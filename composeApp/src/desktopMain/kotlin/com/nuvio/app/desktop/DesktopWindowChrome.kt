@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
@@ -27,13 +26,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposeWindow
+import androidx.compose.ui.awt.awtEventOrNull
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -90,6 +93,7 @@ fun FrameWindowScope.NuvioWindowChrome(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun FrameWindowScope.NuvioTitleBar(
     windowState: WindowState,
@@ -103,15 +107,22 @@ private fun FrameWindowScope.NuvioTitleBar(
             .background(ChromeBackground),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        WindowDraggableArea(modifier = Modifier.weight(1f).fillMaxHeight()) {
+        WindowDraggableArea(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                // Double-click to maximize/restore. Handled in the Final pass and without
+                // consuming, so it never steals the press that WindowDraggableArea needs
+                // (Main pass) to drag the window.
+                .onPointerEvent(PointerEventType.Press, PointerEventPass.Final) { event ->
+                    if (event.awtEventOrNull?.clickCount == 2) toggleMaximize(windowState)
+                },
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth()
-                    .padding(start = 12.dp)
-                    .pointerInput(Unit) {
-                        detectTapGestures(onDoubleTap = { toggleMaximize(windowState) })
-                    },
+                    .padding(start = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Image(
