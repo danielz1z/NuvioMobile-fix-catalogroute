@@ -20,6 +20,8 @@ import com.nuvio.app.desktop.DesktopPlayerRegistry
 import com.nuvio.app.desktop.DesktopRuntimeLog
 import com.nuvio.app.desktop.DesktopUriHandler
 import com.nuvio.app.desktop.DesktopWindowStateStore
+import com.nuvio.app.desktop.NuvioWindowChrome
+import com.nuvio.app.desktop.WindowsChromePolish
 import com.nuvio.app.desktop.WindowsUrlProtocolRegistrar
 import com.nuvio.app.desktop.WindowsNativeBootstrap
 import com.nuvio.app.features.trakt.TraktAuthRepository
@@ -32,6 +34,7 @@ import java.awt.Frame
 import java.awt.Window as AwtWindow
 import java.awt.Color as AwtColor
 import java.awt.GraphicsEnvironment
+import java.awt.event.WindowEvent
 import kotlin.system.exitProcess
 
 private val DesktopWindowBackground = AwtColor(0x0D, 0x0D, 0x0D)
@@ -186,21 +189,30 @@ fun main(args: Array<String>) {
             title = "Nuvio",
             icon = painterResource(Res.drawable.nuvio_window_icon),
             state = startupWindowState,
+            undecorated = true,
         ) {
             DisposableEffect(window) {
                 desktopMainWindow = window
                 window.background = DesktopWindowBackground
                 window.contentPane.background = DesktopWindowBackground
                 window.rootPane.background = DesktopWindowBackground
+                WindowsChromePolish.apply(window)
                 onDispose { desktopMainWindow = null }
             }
 
             val desktopUriHandler = remember { DesktopUriHandler() }
-            CompositionLocalProvider(
-                LocalDesktopWindow provides window,
-                LocalUriHandler provides desktopUriHandler,
+            NuvioWindowChrome(
+                windowState = startupWindowState,
+                onCloseRequest = {
+                    window.dispatchEvent(WindowEvent(window, WindowEvent.WINDOW_CLOSING))
+                },
             ) {
-                App()
+                CompositionLocalProvider(
+                    LocalDesktopWindow provides window,
+                    LocalUriHandler provides desktopUriHandler,
+                ) {
+                    App()
+                }
             }
         }
     }
