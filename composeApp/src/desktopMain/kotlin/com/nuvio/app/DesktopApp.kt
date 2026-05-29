@@ -1,5 +1,6 @@
 package com.nuvio.app
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -22,6 +23,7 @@ import com.nuvio.app.desktop.DesktopUriHandler
 import com.nuvio.app.desktop.DesktopWindowStateStore
 import com.nuvio.app.desktop.NuvioWindowChrome
 import com.nuvio.app.desktop.WindowsChromePolish
+import com.nuvio.app.desktop.WindowsMaximizeFix
 import com.nuvio.app.desktop.WindowsUrlProtocolRegistrar
 import com.nuvio.app.desktop.WindowsNativeBootstrap
 import com.nuvio.app.features.trakt.TraktAuthRepository
@@ -46,6 +48,14 @@ private fun configureMacOsNativeAppearance() {
     if (!osName.contains("mac")) return
     System.setProperty("apple.awt.application.appearance", "NSAppearanceNameDarkAqua")
 }
+
+/**
+ * The custom undecorated chrome is Windows-only: it replaces the white native Windows caption.
+ * On macOS/Linux we keep native decorations (traffic lights / native controls), since an
+ * undecorated window there would strip platform-standard window controls.
+ */
+private val isWindowsOs: Boolean
+    get() = System.getProperty("os.name")?.contains("Windows", ignoreCase = true) == true
 
 private fun computeStartupWindowSize(): DpSize {
     val displayBounds = GraphicsEnvironment.getLocalGraphicsEnvironment()
@@ -189,30 +199,43 @@ fun main(args: Array<String>) {
             title = "Nuvio",
             icon = painterResource(Res.drawable.nuvio_window_icon),
             state = startupWindowState,
-            undecorated = true,
+            undecorated = isWindowsOs,
         ) {
             DisposableEffect(window) {
                 desktopMainWindow = window
                 window.background = DesktopWindowBackground
                 window.contentPane.background = DesktopWindowBackground
                 window.rootPane.background = DesktopWindowBackground
-                WindowsChromePolish.apply(window)
-                onDispose { desktopMainWindow = null }
+                var detachMaximizeFix: (() -> Unit)? = null
+                if (isWindowsOs) {
+                    WindowsChromePolish.apply(window)
+                    detachMaximizeFix = WindowsMaximizeFix.install(window)
+                }
+                onDispose {
+                    detachMaximizeFix?.invoke()
+                    desktopMainWindow = null
+                }
             }
 
             val desktopUriHandler = remember { DesktopUriHandler() }
-            NuvioWindowChrome(
-                windowState = startupWindowState,
-                onCloseRequest = {
-                    window.dispatchEvent(WindowEvent(window, WindowEvent.WINDOW_CLOSING))
-                },
-            ) {
+            val appContent: @Composable () -> Unit = {
                 CompositionLocalProvider(
                     LocalDesktopWindow provides window,
                     LocalUriHandler provides desktopUriHandler,
                 ) {
                     App()
                 }
+            }
+            if (isWindowsOs) {
+                NuvioWindowChrome(
+                    windowState = startupWindowState,
+                    onCloseRequest = {
+                        window.dispatchEvent(WindowEvent(window, WindowEvent.WINDOW_CLOSING))
+                    },
+                    content = appContent,
+                )
+            } else {
+                appContent()
             }
         }
     }

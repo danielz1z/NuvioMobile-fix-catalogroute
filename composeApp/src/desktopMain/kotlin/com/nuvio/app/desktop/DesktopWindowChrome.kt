@@ -37,6 +37,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +49,10 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
+import java.awt.Rectangle
+import java.awt.Toolkit
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import kotlinx.coroutines.delay
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.nuvio_window_icon
@@ -139,11 +145,14 @@ private fun FrameWindowScope.NuvioTitleBar(
                 )
             }
         }
-        CaptionButton(glyph = CaptionGlyph.Minimize) { windowState.isMinimized = true }
-        CaptionButton(glyph = if (maximized) CaptionGlyph.Restore else CaptionGlyph.Maximize) {
+        CaptionButton(glyph = CaptionGlyph.Minimize, label = "Minimize") { windowState.isMinimized = true }
+        CaptionButton(
+            glyph = if (maximized) CaptionGlyph.Restore else CaptionGlyph.Maximize,
+            label = if (maximized) "Restore" else "Maximize",
+        ) {
             toggleMaximize(windowState)
         }
-        CaptionButton(glyph = CaptionGlyph.Close, isClose = true, onClick = onCloseRequest)
+        CaptionButton(glyph = CaptionGlyph.Close, label = "Close", isClose = true, onClick = onCloseRequest)
     }
 }
 
@@ -152,6 +161,7 @@ private enum class CaptionGlyph { Minimize, Maximize, Restore, Close }
 @Composable
 private fun CaptionButton(
     glyph: CaptionGlyph,
+    label: String,
     isClose: Boolean = false,
     onClick: () -> Unit,
 ) {
@@ -167,7 +177,13 @@ private fun CaptionButton(
         modifier = Modifier
             .fillMaxHeight()
             .width(CaptionButtonWidth)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .semantics { contentDescription = label }
             .background(background),
         contentAlignment = Alignment.Center,
     ) {
@@ -233,7 +249,10 @@ private fun rememberWindowPlacement(window: ComposeWindow): WindowPlacement {
  * logged and ignored (older Windows, non-Windows, or missing dwmapi).
  */
 object WindowsChromePolish {
+    private const val S_OK = 0
+    // Dark caption attribute: index 20 on Win10 2004+/Win11, 19 on older Win10 (1809–1909).
     private const val DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+    private const val DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1 = 19
     private const val DWMWA_BORDER_COLOR = 34
     private const val DWMWA_WINDOW_CORNER_PREFERENCE = 33
     private const val DWMWCP_ROUND = 2
@@ -254,13 +273,69 @@ object WindowsChromePolish {
     fun apply(window: ComposeWindow) {
         if (System.getProperty("os.name")?.contains("Windows", ignoreCase = true) != true) return
         runCatching {
-            val hwnd = Native.getWindowPointer(window) ?: return
+            val hwnd = Native.getWindowPointer(window) ?: run {
+                DesktopRuntimeLog.warn("window chrome polish skipped: null HWND")
+                return
+            }
             val dwm = Native.load("dwmapi", Dwmapi::class.java)
-            dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, IntByReference(1), 4)
-            dwm.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, IntByReference(DWMWCP_ROUND), 4)
-            dwm.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, IntByReference(BORDER_COLOR_DARK), 4)
+
+            // Dark caption hint; fall back to the pre-20H1 attribute index on older Win10.
+            var darkHr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, IntByReference(1), 4)
+            if (darkHr != S_OK) {
+                darkHr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1, IntByReference(1), 4)
+            }
+            val cornerHr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, IntByReference(DWMWCP_ROUND), 4)
+            val borderHr = dwm.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, IntByReference(BORDER_COLOR_DARK), 4)
+            DesktopRuntimeLog.info(
+                "window chrome polish hr: darkMode=$darkHr corner=$cornerHr border=$borderHr (0=S_OK)",
+            )
         }.onFailure {
             DesktopRuntimeLog.warn("window chrome polish failed ${it::class.simpleName}:${it.message}")
         }
+    }
+}
+
+/**
+ * Clamps the undecorated window's *maximized* size to the current monitor's work area, so
+ * maximizing no longer covers the Windows taskbar (undecorated AWT frames otherwise maximize to
+ * full screen bounds). Re-clamps when the window moves to a monitor with different work-area
+ * insets. [install] returns a cleanup function that detaches the listener.
+ *
+ * Note: fullscreen playback uses `WindowPlacement.Fullscreen`, which bypasses `maximizedBounds`,
+ * so video still goes truly edge-to-edge.
+ */
+object WindowsMaximizeFix {
+    fun install(window: ComposeWindow): () -> Unit {
+        if (System.getProperty("os.name")?.contains("Windows", ignoreCase = true) != true) return {}
+
+        var applied: Rectangle? = null
+        fun updateMaximizedBounds() {
+            runCatching {
+                val gc = window.graphicsConfiguration ?: return
+                val bounds = gc.bounds
+                val insets = Toolkit.getDefaultToolkit().getScreenInsets(gc)
+                val workArea = Rectangle(
+                    bounds.x + insets.left,
+                    bounds.y + insets.top,
+                    bounds.width - insets.left - insets.right,
+                    bounds.height - insets.top - insets.bottom,
+                )
+                if (workArea != applied) {
+                    window.maximizedBounds = workArea
+                    applied = workArea
+                    DesktopRuntimeLog.info("maximize clamp workArea=$workArea")
+                }
+            }.onFailure {
+                DesktopRuntimeLog.warn("maximize clamp failed ${it::class.simpleName}:${it.message}")
+            }
+        }
+
+        updateMaximizedBounds()
+        val listener = object : ComponentAdapter() {
+            override fun componentMoved(e: ComponentEvent?) = updateMaximizedBounds()
+            override fun componentResized(e: ComponentEvent?) = updateMaximizedBounds()
+        }
+        window.addComponentListener(listener)
+        return { window.removeComponentListener(listener) }
     }
 }
